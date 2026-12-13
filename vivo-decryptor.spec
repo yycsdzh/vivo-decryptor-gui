@@ -19,13 +19,14 @@ _here = os.path.abspath(SPECPATH)
 _src = _here if os.path.exists(os.path.join(_here, 'gui.py')) else os.path.dirname(_here)
 
 crypto_datas, crypto_binaries, crypto_hidden = collect_all('cryptography')
+dnd_datas, dnd_binaries, dnd_hidden = collect_all('tkinterdnd2')
 
 version_info = VSVersionInfo(
-    ffi=FixedFileInfo(filevers=(1, 0, 0, 0), prodvers=(1, 0, 0, 0)),
+    ffi=FixedFileInfo(filevers=(1, 1, 0, 0), prodvers=(1, 1, 0, 0)),
     kids=[
         StringFileInfo([StringTable('040904B0', [
-            StringStruct('FileVersion', '1.0.0'),
-            StringStruct('ProductVersion', '1.0.0'),
+            StringStruct('FileVersion', '1.1.0'),
+            StringStruct('ProductVersion', '1.1.0'),
             StringStruct('ProductName', 'VivoDecryptor'),
             StringStruct('FileDescription', 'Vivo Suite backup decryptor GUI'),
             StringStruct('OriginalFilename', 'VivoDecryptor.exe'),
@@ -37,9 +38,9 @@ version_info = VSVersionInfo(
 a = Analysis(
     [os.path.join(_src, 'gui.py')],
     pathex=[_src],
-    binaries=crypto_binaries,
-    datas=crypto_datas,
-    hiddenimports=['vivo_engine'] + crypto_hidden,
+    binaries=crypto_binaries + dnd_binaries,
+    datas=crypto_datas + dnd_datas,
+    hiddenimports=['vivo_engine'] + crypto_hidden + dnd_hidden,
     hookspath=[],
     runtime_hooks=[],
     excludes=[],

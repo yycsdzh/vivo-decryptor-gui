@@ -8,12 +8,14 @@ Never logs or prints passwords or derived keys.
 """
 
 import base64
+import datetime
 import json
 import os
 import re
 import shutil
 import struct
 import tempfile
+import time
 
 CHUNK_SIZE = 1 << 20  # 1 MiB streaming chunk size
 MAX_RECORD_LEN = 200_000_000
@@ -60,6 +62,133 @@ def _progress(progress_cb, current, total, message=""):
 def _check_cancel(cancel_event):
     if cancel_event is not None and cancel_event.is_set():
         raise CancelledError("Operation cancelled by user.")
+
+
+def _parse_tar_mtime(hdr):
+    """Parse ustar tar header mtime (octal ASCII at bytes 136:148). Returns int epoch or None."""
+    if len(hdr) < 148:
+        return None
+    raw = hdr[136:148].split(b"\x00")[0].strip()
+    if not raw:
+        return None
+    try:
+        val = int(raw, 8)
+    except ValueError:
+        return None
+    return val if val > 0 else None
+
+
+def _dos_to_epoch(dos_time, dos_date):
+    """Convert DOS time/date (16-bit little-endian fields) to local Unix epoch, or None."""
+    if dos_date == 0 and dos_time == 0:
+        return None
+    sec = (dos_time & 0x1F) * 2
+    minute = (dos_time >> 5) & 0x3F
+    hour = (dos_time >> 11) & 0x1F
+    day = dos_date & 0x1F
+    month = (dos_date >> 5) & 0x0F
+    year = ((dos_date >> 9) & 0x7F) + 1980
+    if year < 1980 or not (1 <= month <= 12) or not (1 <= day <= 31):
+        return None
+    if not (0 <= hour <= 23 and 0 <= minute <= 59 and 0 <= sec <= 59):
+        return None
+    try:
+        datetime.datetime(year, month, day, hour, minute, sec)
+        ts = time.mktime((year, month, day, hour, minute, sec, 0, 0, -1))
+    except (ValueError, OverflowError, OSError):
+        return None
+    return ts if ts > 0 else None
+
+
+def _set_windows_creation_time(path, mtime):
+    """Set creation time on Windows via CreateFileW + SetFileTime. Never raises."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        FILE_WRITE_ATTRIBUTES = 0x0100
+        FILE_SHARE_ALL = 0x00000001 | 0x00000002 | 0x00000004
+        OPEN_EXISTING = 3
+        FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+        INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+        class FILETIME(ctypes.Structure):
+            _fields_ = [
+                ("dwLowDateTime", wintypes.DWORD),
+                ("dwHighDateTime", wintypes.DWORD),
+            ]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateFileW.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.HANDLE,
+        ]
+        kernel32.CreateFileW.restype = wintypes.HANDLE
+        kernel32.SetFileTime.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(FILETIME),
+            ctypes.POINTER(FILETIME),
+            ctypes.POINTER(FILETIME),
+        ]
+        kernel32.SetFileTime.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        ticks = int((mtime + 11644473600) * 10**7)
+        if ticks < 0:
+            return
+        ft = FILETIME(ticks & 0xFFFFFFFF, (ticks >> 32) & 0xFFFFFFFF)
+
+        handle = kernel32.CreateFileW(
+            str(path),
+            FILE_WRITE_ATTRIBUTES,
+            FILE_SHARE_ALL,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            None,
+        )
+        if handle == INVALID_HANDLE_VALUE or not handle:
+            return
+        try:
+            kernel32.SetFileTime(handle, ctypes.byref(ft), None, None)
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        pass
+
+
+def _apply_mtime(path, mtime):
+    """Apply access/modification time (and Windows creation time) if mtime is valid (>0)."""
+    if mtime is None or mtime <= 0:
+        return
+    try:
+        os.utime(path, (mtime, mtime))
+    except OSError:
+        pass
+    if os.name == "nt":
+        _set_windows_creation_time(path, mtime)
+
+
+def _apply_dir_times(dir_times):
+    """Apply collected (dir_path, mtime) pairs deepest paths first."""
+    dedup = {}
+    for dir_path, mtime in dir_times:
+        if mtime is not None and mtime > 0:
+            dedup[os.path.normpath(dir_path)] = mtime
+    ordered = sorted(
+        dedup.items(),
+        key=lambda item: (item[0].count(os.sep), len(item[0])),
+        reverse=True,
+    )
+    for dir_path, mtime in ordered:
+        if os.path.isdir(dir_path):
+            _apply_mtime(dir_path, mtime)
 
 
 def b64decode(s):
@@ -359,6 +488,7 @@ def extract_tar_stream(
     progress_cb=None,
     cancel_event=None,
     log_cb=None,
+    restore_times=True,
 ):
     """Parse an Android Backup (.ab) ustar tar stream and extract files in chunks.
 
@@ -369,10 +499,12 @@ def extract_tar_stream(
     selected_set = set(selected_files) if selected_files is not None else None
     n = 0
     wbytes = 0
+    dir_times = []
 
-    def stream_to_file(rel, size):
+    def stream_to_file(rel, size, mtime=None):
         nonlocal n, wbytes
         dest = _safe_join(out_dir, rel)
+        actual_path = dest
         fh = None
         fallback_used = False
         try:
@@ -383,6 +515,7 @@ def extract_tar_stream(
             try:
                 os.makedirs(os.path.dirname(alt), exist_ok=True)
                 fh = open(alt, "wb")
+                actual_path = alt
                 fallback_used = True
                 _log(log_cb, f"Fallback: {rel} -> _flat/{os.path.basename(alt)} ({e})")
             except OSError as e2:
@@ -402,6 +535,9 @@ def extract_tar_stream(
                 remaining -= len(chunk)
         finally:
             fh.close()
+
+        if restore_times and mtime:
+            _apply_mtime(actual_path, mtime)
 
         n += 1
         wbytes += written
@@ -432,9 +568,24 @@ def extract_tar_stream(
             size = int(hdr[124:136].split(b"\x00")[0].strip() or b"0", 8)
         except ValueError:
             break
+        mtime = _parse_tar_mtime(hdr)
         typef = chr(hdr[156]) if hdr[156] else "0"
         rel = sanitize_name(raw_name)
         pad = (512 - size % 512) % 512
+
+        if typef == "5" and rel is not None:
+            dest = _safe_join(out_dir, rel)
+            if selected_set is None or rel in selected_set or raw_name in selected_set:
+                try:
+                    os.makedirs(dest, exist_ok=True)
+                except OSError:
+                    pass
+            if restore_times and mtime:
+                dir_times.append((dest, mtime))
+            total_skip = ((size + 511) // 512) * 512
+            if total_skip and not _skip_exact(read_exact, total_skip, cancel_event=cancel_event):
+                break
+            continue
 
         want = (
             typef == "0"
@@ -442,7 +593,7 @@ def extract_tar_stream(
             and (selected_set is None or rel in selected_set or raw_name in selected_set)
         )
         if want:
-            if not stream_to_file(rel, size):
+            if not stream_to_file(rel, size, mtime=mtime):
                 break
             if pad and not _skip_exact(read_exact, pad, cancel_event=cancel_event):
                 break
@@ -450,6 +601,9 @@ def extract_tar_stream(
             total_skip = ((size + 511) // 512) * 512
             if total_skip and not _skip_exact(read_exact, total_skip, cancel_event=cancel_event):
                 break
+
+    if restore_times and dir_times:
+        _apply_dir_times(dir_times)
 
     return n, wbytes
 
@@ -463,6 +617,7 @@ def _stream_tar_from_records(
     progress_cb=None,
     cancel_event=None,
     log_cb=None,
+    restore_times=True,
 ):
     """Stream-decrypt tar container directly into extract_tar_stream with no temp file."""
     chunk_iter = iter_decrypted_chunks(
@@ -492,6 +647,7 @@ def _stream_tar_from_records(
         progress_cb=None,
         cancel_event=cancel_event,
         log_cb=log_cb,
+        restore_times=restore_times,
     )
 
 
@@ -522,6 +678,7 @@ def _list_tar_entries(path, cancel_event=None):
                 size = int(hdr[124:136].split(b"\x00")[0].strip() or b"0", 8)
             except ValueError:
                 break
+            mtime = _parse_tar_mtime(hdr)
             typef = chr(hdr[156]) if hdr[156] else "0"
             data_off = fh.tell()
             rel = sanitize_name(raw_name)
@@ -532,6 +689,7 @@ def _list_tar_entries(path, cancel_event=None):
                         "raw_name": raw_name,
                         "offset": data_off,
                         "size": size,
+                        "mtime": mtime,
                     }
                 )
             skip = ((size + 511) // 512) * 512
@@ -578,6 +736,7 @@ def _iter_stream_zip_entries(path, scan_chunk=CHUNK_SIZE, cancel_event=None):
             if len(hdr) < 30:
                 break
             flags = struct.unpack_from("<H", hdr, 6)[0]
+            dos_time, dos_date = struct.unpack_from("<HH", hdr, 10)
             csize = struct.unpack_from("<I", hdr, 18)[0]
             nlen, elen = struct.unpack_from("<HH", hdr, 26)
             if not (1 <= nlen <= 8192 and elen <= 8192):
@@ -592,9 +751,13 @@ def _iter_stream_zip_entries(path, scan_chunk=CHUNK_SIZE, cancel_event=None):
                 continue
 
             raw_name = name_b.decode("utf-8", "replace")
+            is_dir = raw_name.endswith("/")
+            mtime = _dos_to_epoch(dos_time, dos_date)
             data_off = hdr_off + 30 + nlen + elen
             has_descr = bool(flags & 0x08)
-            if has_descr or csize == 0:
+            if is_dir and not has_descr and csize == 0:
+                csize = 0
+            elif has_descr or csize == 0:
                 sp = data_off
                 nxt = -1
                 while sp < fsize:
@@ -627,6 +790,8 @@ def _iter_stream_zip_entries(path, scan_chunk=CHUNK_SIZE, cancel_event=None):
                 "raw_name": raw_name,
                 "offset": data_off,
                 "size": csize,
+                "mtime": mtime,
+                "is_dir": is_dir,
             }
             pos = data_off + csize
 
@@ -634,11 +799,15 @@ def _iter_stream_zip_entries(path, scan_chunk=CHUNK_SIZE, cancel_event=None):
 def list_zip_entries(path, cancel_event=None):
     """List entries in a decrypted container temp file (stream-ZIP or .ab tar).
 
-    Returns a list of dicts: {'name': sanitized_rel, 'raw_name': raw, 'offset': int, 'size': int}.
+    Returns a list of dicts: {'name': sanitized_rel, 'raw_name': raw, 'offset': int, 'size': int, 'mtime': float|int|None}.
     """
     if detect_container_type(path) == "tar":
         return _list_tar_entries(path, cancel_event=cancel_event)
-    return list(_iter_stream_zip_entries(path, cancel_event=cancel_event))
+    return [
+        e
+        for e in _iter_stream_zip_entries(path, cancel_event=cancel_event)
+        if not e.get("is_dir")
+    ]
 
 
 def _dump_range(fh, dest, data_off, csize, scan_chunk=CHUNK_SIZE, cancel_event=None):
@@ -666,6 +835,7 @@ def extract_selected(
     progress_cb=None,
     cancel_event=None,
     log_cb=None,
+    restore_times=True,
 ):
     """Extract selected entries from a decrypted temp container (stream-ZIP or .ab tar).
 
@@ -684,17 +854,31 @@ def extract_selected(
                 progress_cb=progress_cb,
                 cancel_event=cancel_event,
                 log_cb=log_cb,
+                restore_times=restore_times,
             )
 
-    entries = list(_iter_stream_zip_entries(temp_path, cancel_event=cancel_event))
-    if selected_set is not None:
-        entries = [
-            e for e in entries
-            if e["name"] in selected_set or e["raw_name"] in selected_set
-        ]
+    all_entries = list(_iter_stream_zip_entries(temp_path, cancel_event=cancel_event))
+    dir_times = []
+    dirs_to_create = []
+    entries = []
+    for e in all_entries:
+        if e.get("is_dir"):
+            dest = _safe_join(out_dir, e["name"])
+            if selected_set is None or e["name"] in selected_set or e["raw_name"] in selected_set:
+                dirs_to_create.append(dest)
+            if restore_times and e.get("mtime"):
+                dir_times.append((dest, e["mtime"]))
+        elif selected_set is None or e["name"] in selected_set or e["raw_name"] in selected_set:
+            entries.append(e)
 
     total_bytes = sum(e["size"] for e in entries)
     check_free_space(out_dir, total_bytes)
+
+    for d in dirs_to_create:
+        try:
+            os.makedirs(d, exist_ok=True)
+        except OSError:
+            pass
 
     rec = 0
     wbytes = 0
@@ -703,6 +887,7 @@ def extract_selected(
             _check_cancel(cancel_event)
             rel = entry["name"]
             dest = _safe_join(out_dir, rel)
+            actual_dest = dest
             try:
                 wbytes += _dump_range(
                     fh, dest, entry["offset"], entry["size"], cancel_event=cancel_event
@@ -713,12 +898,18 @@ def extract_selected(
                     wbytes += _dump_range(
                         fh, alt, entry["offset"], entry["size"], cancel_event=cancel_event
                     )
+                    actual_dest = alt
                     _log(log_cb, f"Fallback: {rel} -> _flat/{os.path.basename(alt)} ({e})")
                 except OSError as e2:
                     _log(log_cb, f"Write failed, skipped {rel} ({e2})")
                     continue
+            if restore_times and entry.get("mtime"):
+                _apply_mtime(actual_dest, entry["mtime"])
             rec += 1
             _progress(progress_cb, wbytes, total_bytes, f"Extracted {rel}")
+
+    if restore_times and dir_times:
+        _apply_dir_times(dir_times)
 
     return rec, wbytes
 
@@ -730,17 +921,28 @@ def parse_stream_zip(
     progress_cb=None,
     cancel_event=None,
     log_cb=None,
+    restore_times=True,
 ):
     """Parse stream-ZIP file and extract all entries into out_dir."""
     os.makedirs(out_dir, exist_ok=True)
     fsize = os.path.getsize(path)
     rec = 0
     wbytes = 0
+    dir_times = []
     with open(path, "rb") as fh:
         for entry in _iter_stream_zip_entries(path, scan_chunk=scan_chunk, cancel_event=cancel_event):
             _check_cancel(cancel_event)
             rel = entry["name"]
             dest = _safe_join(out_dir, rel)
+            if entry.get("is_dir"):
+                try:
+                    os.makedirs(dest, exist_ok=True)
+                except OSError:
+                    pass
+                if restore_times and entry.get("mtime"):
+                    dir_times.append((dest, entry["mtime"]))
+                continue
+            actual_dest = dest
             try:
                 wbytes += _dump_range(
                     fh,
@@ -761,12 +963,17 @@ def parse_stream_zip(
                         scan_chunk=scan_chunk,
                         cancel_event=cancel_event,
                     )
+                    actual_dest = alt
                     _log(log_cb, f"Fallback: {rel} -> _flat/{os.path.basename(alt)} ({e})")
                 except OSError as e2:
                     _log(log_cb, f"Write failed, skipped {rel} ({e2})")
                     continue
+            if restore_times and entry.get("mtime"):
+                _apply_mtime(actual_dest, entry["mtime"])
             rec += 1
             _progress(progress_cb, min(wbytes, fsize), fsize, f"Extracted {rel}")
+    if restore_times and dir_times:
+        _apply_dir_times(dir_times)
     return rec, wbytes
 
 
@@ -790,6 +997,7 @@ def decrypt_backup(
     progress_cb=None,
     cancel_event=None,
     log_cb=None,
+    restore_times=True,
 ):
     """Decrypt a vivo backup directory into out_dir.
 
@@ -798,6 +1006,7 @@ def decrypt_backup(
     - progress_cb: optional callable(current, total, message)
     - cancel_event: optional threading.Event-like object
     - log_cb: optional callable(message)
+    - restore_times: restore file and directory timestamps from archive headers (default True)
 
     Returns summary dict: {'files': int, 'bytes': int, 'containers': dict}.
     Never logs or prints the password or key K.
@@ -847,6 +1056,7 @@ def decrypt_backup(
                 progress_cb=progress_cb,
                 cancel_event=cancel_event,
                 log_cb=log_cb,
+                restore_times=restore_times,
             )
         else:
             tmp_path = decrypt_container_to_temp(
@@ -866,6 +1076,7 @@ def decrypt_backup(
                         progress_cb=progress_cb,
                         cancel_event=cancel_event,
                         log_cb=log_cb,
+                        restore_times=restore_times,
                     )
                 else:
                     n, w = parse_stream_zip(
@@ -874,6 +1085,7 @@ def decrypt_backup(
                         progress_cb=progress_cb,
                         cancel_event=cancel_event,
                         log_cb=log_cb,
+                        restore_times=restore_times,
                     )
             finally:
                 if os.path.exists(tmp_path):

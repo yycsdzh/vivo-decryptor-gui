@@ -22,6 +22,10 @@ Compare the hash of your file with the one in `SHA256SUMS` on the release page. 
 
 The two values must match. If they don't, don't run the file.
 
+## Features
+- Optionally restores the original file times (on by default; the "Restore original file times" checkbox).
+- Drag and drop a backup folder onto the window to select it.
+
 ## Usage
 1. Pick the **backup folder** (the vivo Suite backup).
 2. Pick an **output folder**.

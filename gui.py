@@ -21,6 +21,12 @@ if SCRIPT_DIR not in sys.path:
 
 import vivo_engine
 
+try:
+    from tkinterdnd2 import DND_FILES, TkinterDnD
+except Exception:  # tkinterdnd2 unavailable: drag-and-drop disabled
+    DND_FILES = None
+    TkinterDnD = None
+
 ALL_CONTAINERS = "All containers"
 CHECKED = "\u2611"
 UNCHECKED = "\u2610"
@@ -64,12 +70,16 @@ class VivoDecryptGUI:
         self.output_dir_var = tk.StringVar()
         self.password_var = tk.StringVar()
         self.show_password_var = tk.BooleanVar(value=False)
+        self.restore_times_var = tk.BooleanVar(value=True)
+        self.dnd_enabled = False
         self.container_var = tk.StringVar(value=ALL_CONTAINERS)
         self.status_var = tk.StringVar(value="Ready.")
         self.selection_info_var = tk.StringVar(value="No files loaded.")
 
         self._build_menu()
         self._build_ui()
+
+        self._setup_dnd()
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         atexit.register(self._cleanup_cached_temp)
@@ -147,6 +157,12 @@ class VivoDecryptGUI:
             command=self._on_refresh_file_list,
         )
         self.refresh_btn.grid(row=3, column=2, padx=(6, 0), pady=3)
+        self.restore_times_chk = ttk.Checkbutton(
+            form,
+            text="Restore original file times",
+            variable=self.restore_times_var,
+        )
+        self.restore_times_chk.grid(row=4, column=1, sticky=tk.W, pady=3)
 
         # --- Two-step file list section ---
         files_frame = ttk.LabelFrame(main, text="Container File List (Optional Selective Extraction)", padding=8)
@@ -257,6 +273,7 @@ class VivoDecryptGUI:
         self.show_pw_chk.configure(state=state)
         self.container_combo.configure(state=combo_state)
         self.refresh_btn.configure(state=state)
+        self.restore_times_chk.configure(state=state)
         self.select_all_btn.configure(state=state)
         self.select_none_btn.configure(state=state)
         self.start_btn.configure(state=state)
@@ -278,6 +295,47 @@ class VivoDecryptGUI:
         if path:
             self.backup_dir_var.set(path)
             self._reload_containers()
+
+    def _setup_dnd(self):
+        """Register the window (and children) as a drop target for folders."""
+        if TkinterDnD is None or not getattr(self.root, "TkdndVersion", None):
+            self._append_log("Drag-and-drop unavailable (tkinterdnd2 not loaded); use Browse instead.")
+            return
+
+        def _register(widget):
+            try:
+                widget.drop_target_register(DND_FILES)
+                widget.dnd_bind("<<Drop>>", self._on_drop)
+            except Exception:
+                pass
+            for child in widget.winfo_children():
+                _register(child)
+
+        try:
+            _register(self.root)
+            self.dnd_enabled = True
+        except Exception as exc:
+            self._append_log(f"Drag-and-drop setup failed: {exc}")
+
+    def _on_drop(self, event):
+        if self.is_busy:
+            self._append_log("Drop ignored: an operation is in progress.")
+            return event.action
+        try:
+            paths = self.root.tk.splitlist(event.data)
+        except Exception:
+            paths = [event.data]
+        if not paths:
+            return event.action
+        path = paths[0]
+        if os.path.isdir(path):
+            self.backup_dir_var.set(os.path.normpath(path))
+            self._reload_containers()
+        elif os.path.isfile(path):
+            self._append_log("Dropped item is a file, not a folder; drop a backup folder instead.")
+        else:
+            self._append_log("Dropped item is not a valid folder; ignored.")
+        return event.action
 
     def _browse_output(self):
         path = filedialog.askdirectory(title="Select Output Folder")
@@ -492,13 +550,15 @@ class VivoDecryptGUI:
         self.status_var.set("Starting...")
         self._set_busy(True)
 
+        restore_times = bool(self.restore_times_var.get())
+
         if use_cached:
             self._append_log(
                 f"Extracting {len(selected_names)} selected file(s) from '{container}'..."
             )
             self.worker_thread = threading.Thread(
                 target=self._worker_extract_cached,
-                args=(self.cached_tmp_path, container, selected_names, out_dir),
+                args=(self.cached_tmp_path, container, selected_names, out_dir, restore_times),
                 daemon=True,
             )
         else:
@@ -507,7 +567,7 @@ class VivoDecryptGUI:
             self._append_log(f"Starting decryption of {target_desc}...")
             self.worker_thread = threading.Thread(
                 target=self._worker_decrypt_backup,
-                args=(backup_dir, out_dir, password, only),
+                args=(backup_dir, out_dir, password, only, restore_times),
                 daemon=True,
             )
         self.worker_thread.start()
@@ -580,7 +640,7 @@ class VivoDecryptGUI:
             self._remove_file_quietly(tmp_path)
             self.msg_queue.put(("error", f"Failed to list container files: {exc}"))
 
-    def _worker_extract_cached(self, tmp_path, container, selected_names, out_dir):
+    def _worker_extract_cached(self, tmp_path, container, selected_names, out_dir, restore_times=True):
         out_dir_existed = os.path.exists(out_dir)
         sub_out = os.path.join(out_dir, container)
         sub_existed = os.path.exists(sub_out)
@@ -592,6 +652,7 @@ class VivoDecryptGUI:
                 tmp_path,
                 selected_names,
                 sub_out,
+                restore_times=restore_times,
                 progress_cb=self._make_progress_cb(),
                 cancel_event=self.cancel_event,
                 log_cb=self._make_log_cb(),
@@ -612,7 +673,7 @@ class VivoDecryptGUI:
             self._cleanup_partial_output(out_dir, out_dir_existed, created_subdirs)
             self.msg_queue.put(("error", f"Extraction failed: {exc}"))
 
-    def _worker_decrypt_backup(self, backup_dir, out_dir, password, only):
+    def _worker_decrypt_backup(self, backup_dir, out_dir, password, only, restore_times=True):
         out_dir_existed = os.path.exists(out_dir)
         if only is not None:
             target_containers = [only]
@@ -632,6 +693,7 @@ class VivoDecryptGUI:
                 password,
                 only=only,
                 selected_files=None,
+                restore_times=restore_times,
                 progress_cb=self._make_progress_cb(),
                 cancel_event=self.cancel_event,
                 log_cb=self._make_log_cb(),
@@ -732,7 +794,14 @@ class VivoDecryptGUI:
 
 
 def main():
-    root = tk.Tk()
+    root = None
+    if TkinterDnD is not None:
+        try:
+            root = TkinterDnD.Tk()
+        except Exception:
+            root = None
+    if root is None:
+        root = tk.Tk()
     VivoDecryptGUI(root)
     root.mainloop()
 
